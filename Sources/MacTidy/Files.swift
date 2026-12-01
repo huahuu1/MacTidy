@@ -186,7 +186,7 @@ final class LargeFilesModel: ObservableObject {
         let h = NSHomeDirectory()
         // Bỏ qua ~/Library (dữ liệu app), Thùng rác, thư mục code sinh ra
         let cmd = "find \(FileOps.q(h)) -xdev \\( -path \(FileOps.q(h + "/Library")) -o -path \(FileOps.q(h + "/.Trash")) -o -name node_modules -o -name .git -o -name vendor \\) -prune -o -type f -size +100M -print0 2>/dev/null | xargs -0 stat -f '%b\t%m\t%a\t%N' 2>/dev/null"
-        return Shell.run(cmd).output.split(separator: "\n").compactMap { line in
+        return Shell.run(cmd, timeout: 240).output.split(separator: "\n").compactMap { line in
             let f = line.split(separator: "\t", maxSplits: 3).map(String.init)
             guard f.count == 4, let b = Int64(f[0]), let m = Double(f[1]), let a = Double(f[2]) else { return nil }
             return BigFile(path: f[3], size: b * 512, modified: Date(timeIntervalSince1970: m), accessed: Date(timeIntervalSince1970: a))

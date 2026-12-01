@@ -10,26 +10,48 @@ final class SmartScanModel: ObservableObject {
     @Published var stepIndex = 0
     let steps = [String(localized: "Rác và cache"), String(localized: "App có bản mới"), String(localized: "Mục chạy nền"), String(localized: "File lớn")]
 
-    private func waitWhile(_ busy: @escaping () -> Bool) async {
-        while busy() { try? await Task.sleep(nanoseconds: 300_000_000) }
+    private var runID = 0
+
+    /// Chờ tới khi xong, nhưng không quá `limit` giây (một bước chậm không được giữ cả lần quét).
+    private func waitWhile(limit: TimeInterval, _ busy: @escaping () -> Bool) async {
+        let start = Date()
+        while busy() && Date().timeIntervalSince(start) < limit { try? await Task.sleep(nanoseconds: 300_000_000) }
+        if busy() { AppLog.write("smart scan: step \(stepIndex) passed \(Int(limit))s, moving on") }
     }
 
     func scan() {
         guard phase != .scanning, phase != .running else { return }
         phase = .scanning
+        runID += 1
+        let id = runID
         Task {
-            stepIndex = 0; step = steps[0]
+            let t0 = Date()
+            @MainActor func begin(_ i: Int) -> Bool {
+                guard id == runID else { return false }     // đã bấm Huỷ
+                if i > 0 { AppLog.write(String(format: "smart scan: step %d done at %.0fs", i - 1, Date().timeIntervalSince(t0))) }
+                stepIndex = i; step = steps[i]
+                return true
+            }
+            guard begin(0) else { return }
             await Cleaner.shared.scanAsync()
-            stepIndex = 1; step = steps[1]
+            guard begin(1) else { return }
             UpdaterModel.shared.load()
-            await waitWhile { UpdaterModel.shared.loading }
-            stepIndex = 2; step = steps[2]
+            await waitWhile(limit: 150) { UpdaterModel.shared.loading }
+            guard begin(2) else { return }
             StartupModel.shared.load()
-            await waitWhile { StartupModel.shared.loading }
-            stepIndex = 3; step = steps[3]
+            await waitWhile(limit: 120) { StartupModel.shared.loading }
+            guard begin(3) else { return }
             await LargeFilesModel.shared.scanAsync()
+            guard id == runID else { return }
+            AppLog.write(String(format: "smart scan: finished in %.0fs", Date().timeIntervalSince(t0)))
             phase = .ready
         }
+    }
+
+    func cancel() {
+        runID += 1
+        AppLog.write("smart scan: cancelled at step \(stepIndex)")
+        phase = .idle
     }
 
     func run(monitor: SystemMonitor) {
@@ -59,7 +81,10 @@ struct SmartScanView: View {
                       action: (String(localized: "Quét"), { m.scan() }))
         case .scanning:
             VStack(spacing: 22) {
-                ScanningView(name: m.step, progress: Double(m.stepIndex) / Double(m.steps.count))
+                // Bước đầu có nhiều mục nhỏ: cộng tiến độ của từng mục để thanh tiến độ không đứng ở 0%
+                let sub = m.stepIndex == 0 ? cleaner.progress : 0
+                ScanningView(name: m.stepIndex == 0 && !cleaner.scanningName.isEmpty ? "\(m.step): \(cleaner.scanningName)" : m.step,
+                             progress: (Double(m.stepIndex) + sub) / Double(m.steps.count))
                 HStack(spacing: 18) {
                     ForEach(Array(m.steps.enumerated()), id: \.offset) { i, s in
                         HStack(spacing: 6) {
@@ -73,7 +98,9 @@ struct SmartScanView: View {
                         .animation(Motion.spring, value: m.stepIndex)
                     }
                 }
-                .padding(.bottom, 60)
+                Button("Huỷ") { m.cancel() }
+                    .buttonStyle(.borderless).foregroundStyle(Theme.text2)
+                    .padding(.bottom, 40)
             }
         case .ready, .running, .finished:
             results

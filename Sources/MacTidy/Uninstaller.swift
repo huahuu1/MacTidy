@@ -296,7 +296,7 @@ final class UpdaterModel: ObservableObject {
                 var out: [Outdated] = []
                 let brew = Shell.has("brew")
                 if brew {
-                    let j = Shell.run("brew outdated --cask --greedy --json=v2").output
+                    let j = Shell.run("brew outdated --cask --greedy --json=v2", timeout: 120).output
                     if let d = j.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                        let casks = obj["casks"] as? [[String: Any]] {
                         for c in casks {
@@ -307,7 +307,7 @@ final class UpdaterModel: ObservableObject {
                     }
                 }
                 if Shell.has("mas") {
-                    for line in Shell.run("mas outdated").output.split(separator: "\n") {
+                    for line in Shell.run("mas outdated", timeout: 20).output.split(separator: "\n") {
                         // 497799835 Xcode (15.0 -> 15.1)
                         let s = String(line)
                         guard let sp = s.firstIndex(of: " "), let lp = s.lastIndex(of: "(") else { continue }

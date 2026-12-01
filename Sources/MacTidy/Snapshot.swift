@@ -22,7 +22,7 @@ enum Snapshot {
         await wait(5)
         if want("smart") {
             Nav.shared.page = .smart; await wait(1); shot("smart-idle")
-            SmartScanModel.shared.scan(); await wait(3); shot("smart-scanning")
+            SmartScanModel.shared.scan(); await wait(3); shot("smart-scanning"); await wait(12); shot("smart-scanning-15s")
             await waitWhile { SmartScanModel.shared.phase == .scanning }
             await wait(1); shot("smart-results")
         }

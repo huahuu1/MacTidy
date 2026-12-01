@@ -52,7 +52,7 @@ final class StartupModel: ObservableObject {
     nonisolated static func signature(_ path: String) -> AgentItem.Sign {
         guard !path.isEmpty else { return .unknown }
         guard FileManager.default.fileExists(atPath: path) else { return .missing }
-        let out = Shell.run("codesign -dv --verbose=2 \(FileOps.q(path)) 2>&1").output
+        let out = Shell.run("codesign -dv --verbose=2 \(FileOps.q(path)) 2>&1", timeout: 10).output
         if out.contains("not signed") { return .unsigned }
         if let line = out.split(separator: "\n").first(where: { $0.hasPrefix("Authority=") }) {
             let a = line.replacingOccurrences(of: "Authority=", with: "")
@@ -66,11 +66,11 @@ final class StartupModel: ObservableObject {
     nonisolated static func scanAgents() -> [AgentItem] {
         let fm = FileManager.default
         let uid = getuid()
-        let listOut = Shell.run("launchctl list").output
+        let listOut = Shell.run("launchctl list", timeout: 10).output
         let running = Set(listOut.split(separator: "\n").compactMap { l -> String? in
             let f = l.split(separator: "\t"); return f.count == 3 && f[0] != "-" ? String(f[2]) : nil
         })
-        let disabledOut = Shell.run("launchctl print-disabled gui/\(uid)").output
+        let disabledOut = Shell.run("launchctl print-disabled gui/\(uid)", timeout: 10).output
         let disabled = Set(disabledOut.split(separator: "\n").compactMap { l -> String? in
             let s = l.trimmingCharacters(in: .whitespaces)
             guard s.hasSuffix("=> disabled") || s.hasSuffix("=> true"), let a = s.firstIndex(of: "\""),

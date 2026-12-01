@@ -18,34 +18,89 @@ enum Shell {
         return parts.joined(separator: ":")
     }()
 
+    /// Chạy lệnh, tối đa `timeout` giây. Quá giờ thì dừng lệnh (cả các lệnh con) và trả về phần output đã có,
+    /// status = -2. Nhờ vậy một lệnh bị treo (Docker tự khởi động, hộp thoại xin quyền của macOS chưa ai bấm...)
+    /// không làm cả lần quét đứng mãi.
     @discardableResult
-    static func run(_ command: String) -> (output: String, status: Int32) {
+    static func run(_ command: String, timeout: TimeInterval = 60) -> (output: String, status: Int32) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = ["-f", "-c", command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = envPath
         env["LANG"] = "en_US.UTF-8"
+        env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         p.environment = env
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return ("", -1) }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        let lock = NSLock()
+        var data = Data()
+        let eof = DispatchSemaphore(value: 0)
+        out.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; eof.signal() } else { lock.lock(); data.append(d); lock.unlock() }
+        }
+        do { try p.run() } catch {
+            out.fileHandleForReading.readabilityHandler = nil
+            return ("", -1)
+        }
+        let started = Date()
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            // Dừng lệnh con trước (du, find... do zsh mở), rồi tới zsh
+            let pid = p.processIdentifier
+            let k = Process()
+            k.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            k.arguments = ["-KILL", "-P", "\(pid)"]
+            try? k.run(); k.waitUntilExit()
+            p.terminate()
+            _ = done.wait(timeout: .now() + 2)
+            out.fileHandleForReading.readabilityHandler = nil
+            AppLog.write("timeout \(Int(timeout))s: \(command.prefix(160))")
+            lock.lock(); defer { lock.unlock() }
+            return (String(decoding: data, as: UTF8.self), -2)
+        }
+        // Lệnh đã xong: chờ đọc nốt phần còn lại trong pipe. Không chờ quá 3 giây, vì một tiến trình con
+        // chạy nền (ví dụ "lệnh &") có thể giữ pipe mở mãi.
+        if eof.wait(timeout: .now() + 3) == .timedOut { out.fileHandleForReading.readabilityHandler = nil }
+        let secs = Date().timeIntervalSince(started)
+        if secs > 10 { AppLog.write(String(format: "slow %.0fs: %@", secs, String(command.prefix(160)))) }
+        lock.lock(); defer { lock.unlock() }
         return (String(decoding: data, as: UTF8.self), p.terminationStatus)
     }
 
-    static func has(_ tool: String) -> Bool { run("command -v \(tool)").status == 0 }
+    static func has(_ tool: String) -> Bool { run("command -v \(tool)", timeout: 5).status == 0 }
 
     /// Tổng dung lượng (byte) của các đường dẫn, dùng du.
-    static func size(of paths: [String]) -> Int64 {
-        let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
+    static func size(of paths: [String], timeout: TimeInterval = 90) -> Int64 {
+        // Không kiểm tra tồn tại bằng FileManager ở đây: với thư mục được macOS bảo vệ, lệnh đó có thể
+        // bật hộp thoại xin quyền và đứng chờ mãi. Để du tự bỏ qua đường dẫn không có.
+        let existing = paths
         guard !existing.isEmpty else { return 0 }
         let quoted = existing.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
-        let out = run("du -sk \(quoted) 2>/dev/null | awk '{s+=$1} END{print s+0}'").output
+        let out = run("du -sk \(quoted) 2>/dev/null | awk '{s+=$1} END{print s+0}'", timeout: timeout).output
         return (Int64(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) * 1024
+    }
+}
+
+/// Ghi log ra ~/Library/Logs/MacTidy.log để người dùng gửi kèm khi báo lỗi.
+enum AppLog {
+    private static let queue = DispatchQueue(label: "applog")
+    static let path = NSHomeDirectory() + "/Library/Logs/MacTidy.log"
+
+    static func write(_ s: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(s)\n"
+        queue.async {
+            if let h = FileHandle(forWritingAtPath: path) {
+                h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+            } else {
+                try? line.write(toFile: path, atomically: true, encoding: .utf8)
+            }
+        }
     }
 }
 

@@ -44,7 +44,8 @@ final class Cleaner: ObservableObject {
             .map { "\(h)/Library/Caches/\($0)" }
 
         // File cài đặt trong Downloads
-        let installers = ((try? fm.contentsOfDirectory(atPath: "\(h)/Downloads")) ?? [])
+        let installers = Shell.run("ls -1 \(FileOps.q(h + "/Downloads")) 2>/dev/null", timeout: 20).output
+            .split(separator: "\n").map(String.init)
             .filter { ["dmg", "pkg", "iso", "mpkg", "xip"].contains(($0 as NSString).pathExtension.lowercased()) }
             .map { "\(h)/Downloads/\($0)" }
 
@@ -103,8 +104,10 @@ final class Cleaner: ObservableObject {
         scanning = true
         let result: [CleanItem] = await Task.detached(priority: .userInitiated) {
             var found: [CleanItem] = []
-            let dockerOK = Shell.run("docker info >/dev/null 2>&1").status == 0
-            let dockerDF = dockerOK ? Shell.run("docker system df --format '{{.Type}}\t{{.Reclaimable}}'").output : ""
+            // Docker/OrbStack đang tắt thì "docker info" có thể tự bật Docker rồi đứng chờ: giới hạn 8 giây
+            let t0 = Date()
+            let dockerOK = Shell.has("docker") && Shell.run("docker info >/dev/null 2>&1", timeout: 8).status == 0
+            let dockerDF = dockerOK ? Shell.run("docker system df --format '{{.Type}}\t{{.Reclaimable}}'", timeout: 20).output : ""
             let defs = Cleaner.definitions()
             for (n, d) in defs.enumerated() {
                 var item = d
@@ -118,10 +121,27 @@ final class Cleaner: ObservableObject {
                     guard dockerOK else { continue }
                     item.size = Cleaner.parseDocker(dockerDF, type: dt)
                 } else {
-                    item.size = Shell.size(of: item.paths)
+                    // Thư mục của Mail nằm trong dữ liệu app khác: macOS có thể hỏi quyền, không chờ quá 20 giây
+                    let s = Date()
+                    if item.paths.count > 20 {
+                        // Nhiều thư mục (cache của từng app): đo từng nhóm 10 thư mục để thanh tiến độ chạy dần
+                        var total: Int64 = 0
+                        let chunks = stride(from: 0, to: item.paths.count, by: 10).map { Array(item.paths[$0..<min($0 + 10, item.paths.count)]) }
+                        for (ci, chunk) in chunks.enumerated() {
+                            total += Shell.size(of: chunk, timeout: 60)
+                            let frac = (Double(n) + Double(ci + 1) / Double(chunks.count)) / Double(defs.count)
+                            await MainActor.run { Cleaner.shared.progress = frac }
+                        }
+                        item.size = total
+                    } else {
+                        item.size = Shell.size(of: item.paths, timeout: item.id == "mail" ? 20 : 90)
+                    }
+                    let secs = Date().timeIntervalSince(s)
+                    if secs > 5 { AppLog.write(String(format: "scan %@: %.0fs", item.id, secs)) }
                 }
                 if item.size >= 50 * 1024 * 1024 { found.append(item) }
             }
+            AppLog.write(String(format: "cleaner scan done in %.0fs, %d items", Date().timeIntervalSince(t0), found.count))
             return found.sorted { $0.size > $1.size }
         }.value
         items = result
