@@ -15,6 +15,7 @@ SHA=$(shasum -a 256 $DMG | cut -d' ' -f1)
 gh release create v$VERSION $DMG --repo $REPO --title "MacTidy $VERSION" --generate-notes
 
 [[ -d $TAP_DIR ]] || gh repo clone huahuu1/homebrew-tap $TAP_DIR
+git -C $TAP_DIR pull -q --rebase origin main   # repo brew dùng chung với app khác: lấy bản mới trước
 sed -e "s/__VERSION__/$VERSION/" -e "s/__SHA256__/$SHA/" scripts/mactidy.rb.template > $TAP_DIR/Casks/mactidy.rb
 git -C $TAP_DIR add Casks/mactidy.rb
 git -C $TAP_DIR commit -m "mactidy $VERSION"
