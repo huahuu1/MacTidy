@@ -7,13 +7,17 @@ cask "mactidy" do
   desc "Clean junk, monitor CPU, heat and battery, and hide menu bar icons"
   homepage "https://github.com/huahuu1/MacTidy"
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "MacTidy.app"
 
   # App chưa notarize: gỡ cờ quarantine để mở được ngay
-  postflight do
-    system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/MacTidy.app"]
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args:           ["-dr", "com.apple.quarantine", "{{appdir}}/MacTidy.app"],
+        writable_paths: ["MacTidy.app"],
+        writable_base:  :appdir,
+        must_succeed:   false
   end
 
   uninstall quit: "io.github.huahuu1.mactidy"
