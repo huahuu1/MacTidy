@@ -330,7 +330,7 @@ final class UpdaterModel: ObservableObject {
                 items[i].state = .running
                 let it = items[i]
                 let cmd = it.source == "brew" ? "brew upgrade --cask \(FileOps.q(it.token))" : "mas upgrade \(FileOps.q(it.token))"
-                let ok = await Task.detached { Shell.run(cmd).status == 0 }.value
+                let ok = await Task.detached { Shell.run(cmd, timeout: nil).status == 0 }.value
                 if let j = items.firstIndex(where: { $0.id == id }) { items[j].state = ok ? .done : .failed }
             }
         }

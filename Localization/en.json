@@ -350,5 +350,8 @@
   "Gom icon thanh menu": "Menu Bar Icons",
   ", pin %lld%%": ", battery %lld%%",
   "button.update": "Update",
-  "button.uninstall": "Uninstall"
+  "button.uninstall": "Uninstall",
+  "Không đọc được thư mục này. macOS có thể đang chặn quyền truy cập.": "Couldn't read this folder. macOS may be blocking access.",
+  "Đang đo %lld/%lld mục": "Measured %lld/%lld items",
+  "Chưa đo được (quá 5 phút): %@": "Not measured (over 5 minutes): %@"
 }

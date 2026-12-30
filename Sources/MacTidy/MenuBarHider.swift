@@ -58,6 +58,18 @@ final class MenuBarHider: NSObject, ObservableObject {
         return out
     }
 
+    nonisolated static let systemUIBundles: Set<String> = [
+        "com.apple.MenuBarAgent",
+        "com.apple.notificationcenterui",   // Notification Center, widget
+        "com.apple.controlcenter",          // Control Center, đồng hồ, Wi-Fi, pin
+        "com.apple.Spotlight",
+        "com.apple.systemuiserver",
+        "com.apple.TextInputMenuAgent",     // bộ gõ
+        "com.apple.WindowManager",          // Stage Manager
+        "com.apple.dock",
+        "com.apple.campo",                  // Siri
+    ]
+
     /// Bật giới hạn: chỉ hiện icon hệ thống, MacTidy và các app không bị gom.
     /// Bật giới hạn mới xong mới bỏ giới hạn cũ, để thanh menu không chớp.
     private func nativeActivate(completion: ((Bool) -> Void)? = nil) {
@@ -65,7 +77,9 @@ final class MenuBarHider: NSObject, ObservableObject {
         let myID = activationID
         var allowed = knownBundles.subtracting(hiddenBundles)
         if let me = Bundle.main.bundleIdentifier { allowed.insert(me) }
-        allowed.insert("com.apple.MenuBarAgent")
+        // Thành phần giao diện của macOS luôn được phép. Thiếu chúng thì macOS chặn luôn cả bảng của chúng,
+        // ví dụ bấm đồng hồ không mở được Notification Center.
+        allowed.formUnion(Self.systemUIBundles)
         let system = (0..<64).map { NSNumber(value: $0) }
         MBShimActivate(system, Array(allowed).sorted()) { [weak self] newAssertion, error in
             guard let self else { MBShimInvalidate(newAssertion); return }
@@ -108,6 +122,10 @@ final class MenuBarHider: NSObject, ObservableObject {
     private var toggleItem: NSStatusItem?
     private var separatorItem: NSStatusItem?
     private var rehideTimer: Timer?
+    private var ncMonitor: Any?
+    private var ncTimer: Timer?
+    private var ncSeenOpen = false
+    private var ncStarted = Date()
     private var refitTimer: Timer?
     private let hiddenLength: CGFloat = 10_000
     private let separatorLength: CGFloat = 10
@@ -143,6 +161,7 @@ final class MenuBarHider: NSObject, ObservableObject {
     func install() {
         guard toggleItem == nil, separatorItem == nil else { return }
         if Self.native {
+            startNotificationCenterBridge()
             let tog = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             tog.autosaveName = "MacTidyHiderToggleNative"
             tog.behavior = []
@@ -206,6 +225,8 @@ final class MenuBarHider: NSObject, ObservableObject {
     nonisolated static let separatorHelp = String(localized: "MacTidy: icon bên trái vạch này được gom. Giữ ⌘ và kéo icon qua vạch để gom hoặc bỏ gom.")
 
     func uninstall() {
+        if let m = ncMonitor { NSEvent.removeMonitor(m); ncMonitor = nil }
+        ncTimer?.invalidate(); ncTimer = nil
         nativeRelease()
         rehideTimer?.invalidate()
         refitTimer?.invalidate()
@@ -384,6 +405,100 @@ final class MenuBarHider: NSObject, ObservableObject {
         collapsed = false
         updateToggleIcon()
         if autoHide { scheduleRehide(after: autoHideDelay) }
+    }
+
+    // MARK: - Notification Center
+    //
+    // Khi đang gom icon (MBAssessmentModeAssertion với danh sách giới hạn), macOS khoá Notification Center:
+    // bấm đồng hồ không mở được. Không có tuỳ chọn nào trong cấu hình để mở riêng nó.
+    // Cách xử lý: thấy người dùng bấm vào đồng hồ thì tạm bỏ gom, bấm lại đồng hồ giúp họ,
+    // rồi gom lại khi Notification Center đóng.
+
+    private func startNotificationCenterBridge() {
+        guard ncMonitor == nil else { return }
+        ncMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+            let p = NSEvent.mouseLocation
+            Task { @MainActor in self?.globalClick(at: p) }
+        }
+    }
+
+    private func globalClick(at p: NSPoint) {
+        guard assertion != nil, ncTimer == nil else { return }
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) else { return }
+        let barHeight = max(NSStatusBar.system.thickness, screen.frame.maxY - screen.visibleFrame.maxY)
+        guard p.y >= screen.frame.maxY - barHeight, Self.isClockClick(p, screen: screen) else { return }
+        Self.log("bấm đồng hồ khi đang gom (\(AXIsProcessTrusted() ? "vị trí lấy qua Trợ năng" : "vị trí ước lượng")): tạm hiện icon để mở Notification Center")
+        rehideTimer?.invalidate()
+        nativeRelease()
+        collapsed = false
+        updateToggleIcon()
+        ncSeenOpen = false
+        ncStarted = Date()
+        // Cú bấm vừa rồi đã bị macOS chặn: bấm lại giúp người dùng sau khi bỏ gom
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { Self.click(at: p) }
+        ncTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.notificationCenterTick() }
+        }
+    }
+
+    private func notificationCenterTick() {
+        if Self.notificationCenterVisible() { ncSeenOpen = true; return }
+        // Đã mở rồi đóng, hoặc chờ 8 giây mà không mở: gom lại
+        guard ncSeenOpen || Date().timeIntervalSince(ncStarted) > 8 else { return }
+        ncTimer?.invalidate(); ncTimer = nil
+        Self.log("Notification Center đã đóng: gom lại")
+        if !collapsed { collapse() }
+    }
+
+    /// Đồng hồ luôn là icon ngoài cùng bên phải. Có quyền Trợ năng thì lấy đúng khung của nó, không thì ước lượng.
+    private static func isClockClick(_ p: NSPoint, screen: NSScreen) -> Bool {
+        let primaryH = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        if AXIsProcessTrusted(),
+           let cc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first {
+            let app = AXUIElementCreateApplication(cc.processIdentifier)
+            var bar: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, "AXExtrasMenuBar" as CFString, &bar) == .success, let bar {
+                var kids: CFTypeRef?
+                AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &kids)
+                for item in (kids as? [AXUIElement]) ?? [] {
+                    var ident: CFTypeRef?
+                    AXUIElementCopyAttributeValue(item, kAXIdentifierAttribute as CFString, &ident)
+                    guard (ident as? String) == "com.apple.menuextra.clock" else { continue }
+                    var pos: CFTypeRef?, size: CFTypeRef?
+                    AXUIElementCopyAttributeValue(item, kAXPositionAttribute as CFString, &pos)
+                    AXUIElementCopyAttributeValue(item, kAXSizeAttribute as CFString, &size)
+                    var o = CGPoint.zero, s = CGSize.zero
+                    if let pos { AXValueGetValue(pos as! AXValue, .cgPoint, &o) }
+                    if let size { AXValueGetValue(size as! AXValue, .cgSize, &s) }
+                    let r = CGRect(origin: o, size: s)
+                    if r.width > 0 { return r.contains(CGPoint(x: p.x, y: primaryH - p.y)) }
+                }
+            }
+        }
+        // Không có quyền Trợ năng: đồng hồ mặc định ("Wed 9 Dec 16:21") rộng khoảng 125 điểm, sát mép phải.
+        // Lấy hẹp hơn một chút để không nhầm với icon Control Center ngay bên trái.
+        return p.x >= screen.frame.maxX - 120
+    }
+
+    private static func click(at p: NSPoint) {
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        let q = CGPoint(x: p.x, y: primaryH - p.y)
+        for t in [CGEventType.leftMouseDown, .leftMouseUp] {
+            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: q, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Bảng Notification Center là một cửa sổ gần bằng cả màn hình của process com.apple.notificationcenterui.
+    /// Thông báo nhỏ hiện ở góc (banner) cũng là cửa sổ của process này nhưng nhỏ hơn nhiều, nên bị bỏ qua.
+    private static func notificationCenterVisible() -> Bool {
+        guard let nc = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let pid = nc.processIdentifier
+        return list.contains { w in
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            return (b["Width"] ?? 0) >= 600 && (b["Height"] ?? 0) >= 400
+        }
     }
 
     private func scheduleRehide(after seconds: TimeInterval) {

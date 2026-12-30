@@ -40,7 +40,7 @@ enum Snapshot {
             await waitWhile { AppsModel.shared.findingLeftovers }; await wait(1); shot("uninstall")
         }
         if want("update") { Nav.shared.page = .update; await wait(1); await waitWhile { UpdaterModel.shared.loading }; await wait(1); shot("update") }
-        if want("space") { Nav.shared.page = .space; await wait(1); await waitWhile { SpaceModel.shared.loading }; await wait(1); shot("space") }
+        if want("space") { Nav.shared.page = .space; await wait(10); shot("space-10s"); await waitWhile { SpaceModel.shared.loading }; await wait(1); shot("space") }
         if want("large") {
             Nav.shared.page = .large
             if !LargeFilesModel.shared.scanned { LargeFilesModel.shared.scan() }

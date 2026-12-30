@@ -178,7 +178,7 @@ final class Cleaner: ObservableObject {
                 ok = await FileOps.trash(item.trashPaths).isEmpty
             } else {
                 let cmd = item.cleanCmd
-                ok = await Task.detached { Shell.run(cmd).status == 0 }.value
+                ok = await Task.detached { Shell.run(cmd, timeout: nil).status == 0 }.value
             }
             items[idx].state = ok ? .done : .failed
             cleanProgress = Double(n + 1) / Double(max(1, todo.count))

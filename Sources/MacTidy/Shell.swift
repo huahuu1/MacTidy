@@ -22,7 +22,8 @@ enum Shell {
     /// status = -2. Nhờ vậy một lệnh bị treo (Docker tự khởi động, hộp thoại xin quyền của macOS chưa ai bấm...)
     /// không làm cả lần quét đứng mãi.
     @discardableResult
-    static func run(_ command: String, timeout: TimeInterval = 60) -> (output: String, status: Int32) {
+    /// `timeout: nil` = chờ tới khi xong. Dùng cho lệnh thực thi (xoá, cập nhật, bảo trì): dừng giữa chừng sẽ để lại việc dở dang.
+    static func run(_ command: String, timeout: TimeInterval? = 60) -> (output: String, status: Int32) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = ["-f", "-c", command]
@@ -50,7 +51,7 @@ enum Shell {
             return ("", -1)
         }
         let started = Date()
-        if done.wait(timeout: .now() + timeout) == .timedOut {
+        if done.wait(timeout: timeout.map { .now() + $0 } ?? .distantFuture) == .timedOut {
             // Dừng lệnh con trước (du, find... do zsh mở), rồi tới zsh
             let pid = p.processIdentifier
             let k = Process()
@@ -60,7 +61,7 @@ enum Shell {
             p.terminate()
             _ = done.wait(timeout: .now() + 2)
             out.fileHandleForReading.readabilityHandler = nil
-            AppLog.write("timeout \(Int(timeout))s: \(command.prefix(160))")
+            AppLog.write("timeout \(Int(timeout ?? 0))s: \(command.prefix(160))")
             lock.lock(); defer { lock.unlock() }
             return (String(decoding: data, as: UTF8.self), -2)
         }

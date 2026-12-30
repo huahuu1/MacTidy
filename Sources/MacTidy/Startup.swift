@@ -125,7 +125,7 @@ final class StartupModel: ObservableObject {
             ? "launchctl enable gui/\(uid)/\(FileOps.q(a.label)); launchctl bootstrap gui/\(uid) \(FileOps.q(a.plist))"
             : "launchctl bootout gui/\(uid) \(FileOps.q(a.plist)); launchctl disable gui/\(uid)/\(FileOps.q(a.label))"
         Task {
-            _ = await Task.detached { Shell.run(cmd) }.value
+            _ = await Task.detached { Shell.run(cmd, timeout: nil) }.value
             loaded = false; load()
         }
     }
@@ -284,7 +284,7 @@ final class MaintenanceModel: ObservableObject {
             }
             for i in sel where !tasks[i].admin {
                 let cmd = tasks[i].cmd
-                let ok = await Task.detached { Shell.run(cmd).status == 0 }.value
+                let ok = await Task.detached { Shell.run(cmd, timeout: nil).status == 0 }.value
                 tasks[i].state = ok ? .done : .failed
             }
             running = false

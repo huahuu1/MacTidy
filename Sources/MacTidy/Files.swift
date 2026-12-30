@@ -20,35 +20,88 @@ final class SpaceModel: ObservableObject {
     @Published var total: Int64 = 0
     @Published var loading = false
     @Published var message: String?
+    /// Tiến độ đo: số mục đã xong / tổng số mục
+    @Published var done = 0
+    @Published var count = 0
+    /// Các mục đo quá lâu nên bỏ qua
+    @Published var skipped: [String] = []
     private var cache: [String: [DiskNode]] = [:]
+    private var runID = 0
+    private var task: Task<Void, Never>?
 
-    nonisolated static func children(_ dir: String) -> [DiskNode] {
-        // du trên macOS không cho dùng -a cùng -d, nên đo từng mục con bằng -s (glob_dots: gồm cả file ẩn)
+    /// Liệt kê mục con (gồm file ẩn). nil = không đọc được thư mục.
+    nonisolated static func list(_ dir: String) -> [String]? {
+        let r = Shell.run("ls -1A \(FileOps.q(dir)) 2>/dev/null", timeout: 20)
+        if r.status != 0 && r.output.isEmpty { return nil }
         let base = dir == "/" ? "" : dir
-        let out = Shell.run("setopt null_glob glob_dots; du -skx -- \(FileOps.q(base))/* 2>/dev/null").output
+        return r.output.split(separator: "\n").map { "\(base)/\($0)" }
+    }
+
+    /// Đo dung lượng một nhóm mục con. Quá giờ thì đo lại từng mục, mục nào vẫn quá giờ thì trả về trong `skipped`.
+    nonisolated static func measure(_ paths: [String], timeout: TimeInterval = 300) -> (nodes: [DiskNode], skipped: [String]) {
+        let r = Shell.run("du -skx -- \(paths.map(FileOps.q).joined(separator: " ")) 2>/dev/null", timeout: timeout)
+        if r.status == -2 {
+            if paths.count == 1 { return ([], paths) }
+            var out: (nodes: [DiskNode], skipped: [String]) = ([], [])
+            for p in paths {
+                let one = measure([p], timeout: timeout)
+                out.nodes += one.nodes; out.skipped += one.skipped
+            }
+            return out
+        }
         var nodes: [DiskNode] = []
-        for line in out.split(separator: "\n") {
+        for line in r.output.split(separator: "\n") {
             guard let tab = line.firstIndex(of: "\t"), let kb = Int64(line[..<tab]) else { continue }
             let p = String(line[line.index(after: tab)...])
-            if p == dir || p == dir + "/" { continue }
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: p, isDirectory: &isDir)
             let pkg = p.hasSuffix(".app") || p.hasSuffix(".photoslibrary")
             nodes.append(DiskNode(path: p, size: kb * 1024, isDir: isDir.boolValue && !pkg))
         }
-        return nodes.sorted { $0.size > $1.size }
+        return (nodes, [])
     }
 
     func open(_ p: String, force: Bool = false) {
+        task?.cancel()          // đang đo thư mục khác thì bỏ lượt đó
+        runID += 1
+        let id = runID
         path = p
         message = nil
-        if !force, let c = cache[p] { nodes = c; total = c.reduce(0) { $0 + $1.size }; return }
+        skipped = []
+        if !force, let c = cache[p] { nodes = c; total = c.reduce(0) { $0 + $1.size }; loading = false; return }
         loading = true
-        nodes = []
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { SpaceModel.children(p) }.value
-            cache[p] = r
-            if path == p { nodes = r; total = r.reduce(0) { $0 + $1.size } }
+        nodes = []; total = 0; done = 0; count = 0
+        task = Task {
+            let found = await Task.detached(priority: .userInitiated) { SpaceModel.list(p) }.value
+            guard id == runID else { return }
+            guard let items = found else {
+                message = String(localized: "Không đọc được thư mục này. macOS có thể đang chặn quyền truy cập.")
+                loading = false
+                return
+            }
+            count = items.count
+            // Tối đa khoảng 60 nhóm để không mở quá nhiều process, đo 4 nhóm cùng lúc, xong nhóm nào hiện nhóm đó
+            let step = max(1, items.count / 60)
+            let groups = stride(from: 0, to: items.count, by: step).map { Array(items[$0..<min($0 + step, items.count)]) }
+            await withTaskGroup(of: (Int, [DiskNode], [String]).self) { tg in
+                var next = 0
+                func add() {
+                    guard next < groups.count, !Task.isCancelled else { return }
+                    let g = groups[next]; next += 1
+                    tg.addTask(priority: .userInitiated) { let r = SpaceModel.measure(g); return (g.count, r.nodes, r.skipped) }
+                }
+                for _ in 0..<4 { add() }
+                for await (n, got, miss) in tg {
+                    guard id == runID else { continue }
+                    done += n
+                    nodes = (nodes + got).sorted { $0.size > $1.size }
+                    total += got.reduce(0) { $0 + $1.size }
+                    skipped += miss
+                    add()
+                }
+            }
+            guard id == runID else { return }
+            if skipped.isEmpty { cache[p] = nodes }   // còn mục chưa đo được thì lần sau đo lại
             loading = false
         }
     }
@@ -85,9 +138,13 @@ struct SpaceLensView: View {
                 Button { m.up() } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain).disabled(m.path == "/")
                 Text(FileOps.pretty(m.path)).font(.headline).lineLimit(1).truncationMode(.head)
                 Spacer()
-                if !m.loading { Text(fmtBytes(m.total)).font(.system(.title3, design: .rounded).weight(.semibold)) }
+                if m.loading {
+                    ProgressView().controlSize(.small)
+                    Text("Đang đo \(m.done)/\(m.count) mục").font(.callout.monospacedDigit()).foregroundStyle(Theme.text2)
+                }
+                Text(fmtBytes(m.total)).font(.system(.title3, design: .rounded).weight(.semibold))
             }
-            if m.loading {
+            if m.loading && m.nodes.isEmpty {
                 BusyView(text: String(localized: "Đang tính dung lượng \(FileOps.pretty(m.path)). Thư mục lớn có thể mất 1 đến 2 phút..."))
             } else {
                 // Dải màu tỉ lệ cho 6 mục lớn nhất
@@ -105,6 +162,10 @@ struct SpaceLensView: View {
                 .id(m.path)
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .leading)))
                 if let msg = m.message { Text(msg).foregroundStyle(Theme.mint) }
+                if !m.skipped.isEmpty {
+                    Text("Chưa đo được (quá 5 phút): \(m.skipped.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))")
+                        .font(.callout).foregroundStyle(Color(hex: 0xF2B544))
+                }
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(m.nodes.prefix(200).enumerated()), id: \.element.id) { i, n in row(n, color: i < 6 ? palette[i % palette.count] : Color.white.opacity(0.25)).staggerIn(i) }
